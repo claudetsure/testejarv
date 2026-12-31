@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jarvis</title>
+<style>
+:root{color-scheme:dark;--fundo:#07131f;--texto:#e6f4fb;--arco:#5fd4ff;--suave:#8aa6b8}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fundo);color:var(--texto);font:16px/1.5 system-ui,sans-serif;padding:24px;max-width:480px;margin-inline:auto;text-align:center}
+h1{font-weight:300;margin:0 0 16px}
+#anel{width:180px;height:180px;margin:0 auto 16px;border-radius:50%;border:6px double var(--suave);display:grid;place-items:center;padding:16px}
+#anel.ouvindo{border-color:var(--arco);box-shadow:0 0 32px var(--arco),inset 0 0 32px var(--arco)}
+input,button{width:100%;padding:14px;margin-top:8px;border-radius:8px;border:1px solid var(--suave);background:transparent;color:inherit;font:inherit}
+button{background:var(--arco);color:var(--fundo);border:0;font-weight:600}
+#log{text-align:left;margin-top:24px}
+#log p{margin:0 0 12px;white-space:pre-wrap}
+small{color:var(--suave)}
+</style>
+</head>
+<body>
+<h1>Jarvis</h1>
+<div id="anel" role="status">Desligado</div>
+<input id="chave" type="password" placeholder="Cole sua chave do Gemini" aria-label="Chave do Gemini">
+<input id="modelo" value="gemini-3.5-flash-lite" aria-label="Modelo do Gemini">
+<button id="botao">Ligar</button>
+<small>Diga "Jarvis" e a sua pergunta. Deixe esta tela aberta.</small>
+<div id="log"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const Reconhecimento = window.SpeechRecognition || window.webkitSpeechRecognition;
+const NOME = /\b(jarvis|j[aá]rvis|jarves|jarbas|d?jarvis)\b/i;
+let ligado = false, ocupado = false, esperandoAte = 0, rec, tela, historico = [];
+
+try { $('chave').value = localStorage.getItem('chave') || ''; } catch {}
+
+function status(t, ouvindo) { $('anel').textContent = t; $('anel').classList.toggle('ouvindo', !!ouvindo); }
+function registrar(quem, texto) {
+  const p = document.createElement('p');
+  p.textContent = quem + ': ' + texto;
+  $('log').prepend(p);
+}
+
+function ouvir() {
+  if (!ligado || ocupado) return;
+  rec = new Reconhecimento();
+  rec.lang = 'pt-BR';
+  rec.onresult = e => tratar(e.results[0][0].transcript.trim());
+  rec.onerror = e => {
+    if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(e.error)) {
+      desligar();
+      registrar('Aviso', 'Sem acesso ao microfone. Libere a permissão no navegador.');
+    }
+  };
+  rec.onend = () => setTimeout(ouvir, 300);
+  status('Aguardando "Jarvis"', Date.now() < esperandoAte);
+  try { rec.start(); } catch {}
+}
+
+function tratar(frase) {
+  let pergunta;
+  const achou = frase.match(NOME);
+  if (achou) pergunta = frase.slice(achou.index + achou[0].length).replace(/^[\s,.!?]+/, '');
+  else if (Date.now() < esperandoAte) pergunta = frase;
+  else return;
+  ocupado = true;
+  rec.abort();
+  if (!pergunta) { esperandoAte = Date.now() + 10000; falar('Sim?'); return; }
+  esperandoAte = 0;
+  perguntar(pergunta);
+}
+
+async function perguntar(texto) {
+  registrar('Você', texto);
+  status('Pensando…', true);
+  const mensagens = [...historico, { role: 'user', parts: [{ text: texto }] }];
+  try {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent($('modelo').value.trim())}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': $('chave').value.trim() },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: 'Você é Jarvis, um assistente pessoal. Responda em português do Brasil, em frases curtas, sem formatação.' }] },
+        contents: mensagens
+      })
+    });
+    const dados = await r.json();
+    if (!r.ok) throw new Error(r.status === 429 ? 'A cota grátis acabou por agora.' : dados.error?.message || 'Erro ' + r.status);
+    const resposta = (dados.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+    if (!resposta) throw new Error('O Gemini não devolveu texto.');
+    historico = [...mensagens, { role: 'model', parts: [{ text: resposta }] }].slice(-10);
+    registrar('Jarvis', resposta);
+    falar(resposta);
+  } catch (erro) {
+    registrar('Erro', erro.message);
+    falar('Tive um problema. Veja a tela.');
+  }
+}
+
+function falar(texto) {
+  status('Falando…', true);
+  speechSynthesis.cancel();
+  const fala = new SpeechSynthesisUtterance(texto);
+  fala.lang = 'pt-BR';
+  let terminou = false;
+  const fim = () => { if (terminou) return; terminou = true; clearTimeout(reserva); ocupado = false; ouvir(); };
+  const reserva = setTimeout(fim, 4000 + texto.length * 100);
+  fala.onend = fala.onerror = fim;
+  speechSynthesis.speak(fala);
+}
+
+async function manterTela() {
+  try { tela = await navigator.wakeLock.request('screen'); } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (ligado && !document.hidden) manterTela(); });
+
+function desligar() {
+  ligado = false; ocupado = false;
+  rec?.abort(); speechSynthesis.cancel(); tela?.release();
+  $('botao').textContent = 'Ligar';
+  status('Desligado');
+}
+
+$('botao').onclick = () => {
+  if (ligado) return desligar();
+  if (!Reconhecimento) return registrar('Aviso', 'Este navegador não reconhece voz. Use o Chrome no Android.');
+  if (!$('chave').value.trim()) return registrar('Aviso', 'Cole a chave do Gemini primeiro.');
+  try { localStorage.setItem('chave', $('chave').value.trim()); } catch {}
+  ligado = true;
+  $('botao').textContent = 'Desligar';
+  manterTela();
+  ocupado = true;
+  falar('Jarvis ligado.');
+};
+</script>
+</body>
+</html>
